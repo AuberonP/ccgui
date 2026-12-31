@@ -9,21 +9,14 @@
 //! (default ccmatch.jsonl).
 
 use std::io::Write;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use ccgui::ccp::rules::Outcome;
 use ccgui::ccp::state::State;
-use ccgui::engine::CcpEngine;
-use ccgui::game::player_label;
+use ccgui::engine::{CcpEngine, SearchMode};
+use ccgui::game::{match_clocks, player_label, ClockState, SideCfg, SideKind};
 
-struct SideOpt {
-    cmd: String,
-    env: Vec<(String, String)>,
-    cwd: Option<String>,
-    movetime_ms: u64,
-    threads: usize,
-    label: String,
-}
+type SideOpt = SideCfg;
 
 fn usage() -> ! {
     eprintln!(
@@ -32,7 +25,13 @@ fn usage() -> ! {
          \x20   --games N        number of games (default 2)\n\
          \x20   --movetime MS    per-move budget for both sides (default 200)\n\
          \x20   --p0-movetime MS / --p1-movetime MS   per-side overrides\n\
-         \x20   --threads N      engine threads for both sides (default 1)\n\
+         \x20   --threads N      engine threads for both sides (default 1; 0 disables option)\n\
+         \x20   --nodes N        use go nodes N instead of movetime\n\
+         \x20   --depth N        use go depth N instead of movetime\n\
+         \x20   --clock MS       use match clocks with MS initial time per side\n\
+         \x20   --protocol       negotiate and require protocol ccp 1\n\
+         \x20   --gpu VALUE      send setoption name GPU value VALUE\n\
+         \x20   --startpos       send position startpos at game start\n\
          \x20   --out FILE       JSONL game log (default ccmatch.jsonl)\n\
          \x20   --noswap         A always plays P1 (default: colors swap each game)\n\
          \x20 SPEC = any engine command line\n\
@@ -47,17 +46,16 @@ fn resolve(spec: &str, movetime: u64, threads: usize) -> Result<SideOpt, String>
     }
     let first = spec.split_whitespace().next().unwrap_or(spec).to_string();
     Ok(SideOpt {
+        kind: SideKind::Engine,
         cmd: spec.to_string(),
         env: Vec::new(),
         cwd: None,
         movetime_ms: movetime,
         threads,
+        search: SearchMode::MovetimeMs(movetime),
         label: first,
+        ..Default::default()
     })
-}
-
-fn esc(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
 struct GameLog {
@@ -70,6 +68,7 @@ struct GameLog {
     ms: [u64; 2],
     moves: Vec<String>,
     secs: f64,
+    clocks: Option<[u64; 2]>,
 }
 
 fn play_game(
@@ -88,6 +87,7 @@ fn play_game(
     let t0 = Instant::now();
     let mut winner: Option<usize> = None;
     let mut reason = String::new();
+    let mut clocks = match_clocks(sides[0], sides[1]).map(ClockState::new);
 
     // Scripted opening for side A: consume A's moves (log notation
     // "p.from-...-to") in order. Opponent (B) still thinks live each ply, so
@@ -111,27 +111,102 @@ fn play_game(
     let mut scripted_used = 0usize;
     let outcome = loop {
         let p = state.player;
+        if let Some(clock) = &mut clocks {
+            if clock.expired(p) {
+                clock.settle(p, Instant::now());
+                winner = Some(1 - p);
+                reason = "timeout".into();
+                break None;
+            }
+        }
         if maxply > 0 && state.ply >= maxply {
+            if let Some(clock) = &mut clocks {
+                clock.settle(p, Instant::now());
+            }
             reason = "maxply".into();
             break None;
         }
         if engines[p].is_none() {
             match CcpEngine::launch(&sides[p].cmd, &sides[p].env, sides[p].cwd.as_deref()) {
-                Ok(mut e) => match e.handshake(sides[p].threads) {
-                    Ok(()) => engines[p] = Some(e),
-                    Err(err) => {
-                        winner = Some(1 - p);
-                        reason = format!("{} handshake forfeit: {err}", player_label(p));
-                        break None;
+                Ok(mut e) => {
+                    let handshake_timeout = clocks
+                        .as_ref()
+                        .map(|clock| clock.remaining_duration(p))
+                        .unwrap_or(Duration::from_secs(125));
+                    match e.handshake_with_timeout(&sides[p].handshake(), handshake_timeout) {
+                        Ok(()) => {
+                            if clocks
+                                .as_ref()
+                                .map(|clock| clock.expired(p))
+                                .unwrap_or(false)
+                            {
+                                if let Some(clock) = &mut clocks {
+                                    clock.settle(p, Instant::now());
+                                }
+                                winner = Some(1 - p);
+                                reason = "timeout".into();
+                                e.kill();
+                                break None;
+                            }
+                            engines[p] = Some(e);
+                        }
+                        Err(err) => {
+                            let timed_out = clocks
+                                .as_ref()
+                                .map(|clock| clock.expired(p))
+                                .unwrap_or(false);
+                            if let Some(clock) = &mut clocks {
+                                clock.settle(p, Instant::now());
+                            }
+                            winner = Some(1 - p);
+                            reason = if timed_out {
+                                "timeout".into()
+                            } else {
+                                format!("{} handshake forfeit: {err}", player_label(p))
+                            };
+                            break None;
+                        }
                     }
-                },
+                }
                 Err(err) => {
+                    let timed_out = clocks
+                        .as_ref()
+                        .map(|clock| clock.expired(p))
+                        .unwrap_or(false);
+                    if let Some(clock) = &mut clocks {
+                        clock.settle(p, Instant::now());
+                    }
                     winner = Some(1 - p);
-                    reason = format!("{} launch forfeit: {err}", player_label(p));
+                    reason = if timed_out {
+                        "timeout".into()
+                    } else {
+                        format!("{} launch forfeit: {err}", player_label(p))
+                    };
                     break None;
                 }
             }
         }
+        let live = clocks.as_ref().map(|clock| clock.remaining_pair(true));
+        if clocks
+            .as_ref()
+            .map(|clock| clock.expired(p))
+            .unwrap_or(false)
+        {
+            if let Some(clock) = &mut clocks {
+                clock.settle(p, Instant::now());
+            }
+            winner = Some(1 - p);
+            reason = "timeout".into();
+            break None;
+        }
+        let mode = sides[p].search_mode(live);
+        let timeout = match mode {
+            SearchMode::Clock { .. } => clocks
+                .as_ref()
+                .map(|clock| clock.remaining_duration(p) + Duration::from_secs(2))
+                .unwrap_or_else(|| mode.response_timeout(p)),
+            _ => mode.response_timeout(p),
+        };
         let t = Instant::now();
         let scripted = if p == a_seat && scripted_used < script.len() {
             let (f, tt) = script[scripted_used];
@@ -145,26 +220,34 @@ fn play_game(
         } else {
             None
         };
-        let path = match scripted {
-            Some(v) => v,
-            None => {
-                let res = engines[p].as_mut().unwrap().think(
-                    &state.to_compact(),
-                    p,
-                    state.ply,
-                    sides[p].movetime_ms,
-                );
-                match res {
-                    Ok(v) => v,
-                    Err(err) => {
-                        winner = Some(1 - p);
-                        reason = format!("{} forfeit: {err}", player_label(p));
-                        break None;
-                    }
-                }
-            }
+        let result = match scripted {
+            Some(path) => Ok(path),
+            None => engines[p].as_mut().unwrap().think_with_timeout(
+                &state.to_compact(),
+                p,
+                state.ply,
+                &mode,
+                timeout,
+            ),
         };
         ms[p] += t.elapsed().as_millis() as u64;
+        let remaining = clocks.as_mut().map(|clock| clock.settle(p, Instant::now()));
+        if remaining
+            .map(|remaining| remaining.is_zero())
+            .unwrap_or(false)
+        {
+            winner = Some(1 - p);
+            reason = "timeout".into();
+            break None;
+        }
+        let path = match result {
+            Ok(path) => path,
+            Err(err) => {
+                winner = Some(1 - p);
+                reason = format!("{} forfeit: {err}", player_label(p));
+                break None;
+            }
+        };
         let path = match ccgui::ccp::moves::validate_engine_path(&state, p, &path) {
             Ok(path) => path,
             Err(err) => {
@@ -186,7 +269,11 @@ fn play_game(
                 .join("-")
         ));
         match ccgui::ccp::rules::terminal(&state) {
-            Outcome::Ongoing => {}
+            Outcome::Ongoing => {
+                if let Some(clock) = &mut clocks {
+                    clock.start_turn(state.player, Instant::now());
+                }
+            }
             Outcome::Win(w) => break Some((Some(w), "goal".to_string())),
             Outcome::Draw => {
                 let r = if state.ply >= ccgui::ccp::rules::MAX_PLY {
@@ -217,6 +304,7 @@ fn play_game(
         ms,
         moves,
         secs: t0.elapsed().as_secs_f64(),
+        clocks: clocks.as_ref().map(|clock| clock.remaining_pair(false)),
     }
 }
 
@@ -232,6 +320,12 @@ fn main() {
     let mut swap = true;
     let mut maxply: u32 = 0;
     let mut opening_file: Option<String> = None;
+    let mut nodes = None;
+    let mut depth = None;
+    let mut clock = None;
+    let mut protocol = false;
+    let mut gpu = None;
+    let mut startpos = false;
 
     let mut it = argv.into_iter();
     while let Some(a) = it.next() {
@@ -253,6 +347,12 @@ fn main() {
             "--p0-movetime" => mt0 = val("--p0-movetime").parse().unwrap_or_else(|_| usage()),
             "--p1-movetime" => mt1 = val("--p1-movetime").parse().unwrap_or_else(|_| usage()),
             "--threads" => threads = val("--threads").parse().unwrap_or_else(|_| usage()),
+            "--nodes" => nodes = Some(val("--nodes").parse().unwrap_or_else(|_| usage())),
+            "--depth" => depth = Some(val("--depth").parse().unwrap_or_else(|_| usage())),
+            "--clock" => clock = Some(val("--clock").parse().unwrap_or_else(|_| usage())),
+            "--protocol" => protocol = true,
+            "--gpu" => gpu = Some(val("--gpu")),
+            "--startpos" => startpos = true,
             "--out" => out = val("--out"),
             "--noswap" => swap = false,
             "--opening" => opening_file = Some(val("--opening")),
@@ -295,6 +395,41 @@ fn main() {
         }
     };
     b.movetime_ms = mt1;
+    let selected = [nodes, depth, clock]
+        .into_iter()
+        .filter(|value| value.is_some())
+        .count();
+    if selected > 1 {
+        eprintln!("--nodes, --depth, and --clock are mutually exclusive");
+        usage();
+    }
+    if nodes == Some(0) || depth == Some(0) || clock == Some(0) {
+        eprintln!("--nodes, --depth, and --clock values must be greater than zero");
+        usage();
+    }
+    let depth = depth.map(|depth| {
+        u32::try_from(depth).unwrap_or_else(|_| {
+            eprintln!("--depth must fit in an unsigned 32-bit integer");
+            usage()
+        })
+    });
+    for side in [&mut a, &mut b] {
+        side.negotiate_protocol = protocol;
+        side.gpu = gpu.clone();
+        side.startpos = startpos;
+        side.search = if let Some(nodes) = nodes {
+            SearchMode::Nodes(nodes)
+        } else if let Some(depth) = depth {
+            SearchMode::Depth(depth)
+        } else if let Some(clock) = clock {
+            SearchMode::Clock {
+                wtime_ms: clock,
+                btime_ms: clock,
+            }
+        } else {
+            SearchMode::MovetimeMs(side.movetime_ms)
+        };
+    }
 
     let mut log = std::fs::OpenOptions::new()
         .create(true)
@@ -306,11 +441,11 @@ fn main() {
         });
 
     println!(
-        "match: {} [{}ms]  vs  {} [{}ms]  ·  {games} games, movetime swap={} threads={threads}",
+        "match: {} [{:?}]  vs  {} [{:?}]  ·  {games} games, swap={} threads={threads}",
         a.label,
-        a.movetime_ms,
+        a.search,
         b.label,
-        b.movetime_ms,
+        b.search,
         if swap { "on" } else { "off" }
     );
 
@@ -343,20 +478,21 @@ fn main() {
             a_color[if a_is_p0 { 0 } else { 1 }].2 += 1;
         }
 
-        let line = format!(
-            "{{\"game\":{},\"p0\":\"{}\",\"p1\":\"{}\",\"winner\":{},\"reason\":\"{}\",\"ply\":{},\"ms\":[{},{}],\"secs\":{:.2},\"moves\":[{}]}}",
-            gl.game,
-            esc(&gl.p0),
-            esc(&gl.p1),
-            match gl.winner { Some(w) => w.to_string(), None => "null".into() },
-            esc(&gl.reason),
-            gl.ply,
-            gl.ms[0],
-            gl.ms[1],
-            gl.secs,
-            gl.moves.iter().map(|m| format!("\"{m}\"")).collect::<Vec<_>>().join(",")
-        );
-        let _ = writeln!(log, "{line}");
+        let mut record = serde_json::json!({
+            "game": gl.game,
+            "p0": gl.p0,
+            "p1": gl.p1,
+            "winner": gl.winner,
+            "reason": gl.reason,
+            "ply": gl.ply,
+            "ms": gl.ms,
+            "secs": (gl.secs * 100.0).round() / 100.0,
+            "moves": gl.moves,
+        });
+        if let Some(clocks) = gl.clocks {
+            record["clocks"] = serde_json::json!(clocks);
+        }
+        let _ = writeln!(log, "{record}");
         let _ = log.flush();
 
         let verdict = match gl.winner {

@@ -8,11 +8,14 @@
 
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use egui::{Align2, Color32, FontId, Pos2, Rect, Sense, Shape, Stroke, Ui, Vec2};
 
-use ccgui::game::{player_label, same_engine, Game, SideCfg, SideKind, Snapshot, Status};
+use ccgui::engine::{AnalysisResult, EngineSetting, SearchMode};
+use ccgui::game::{player_label, Game, SideCfg, SideKind, Snapshot, Status};
+use ccgui::presets::EngineDefinition;
 
 const P1_COLOR: Color32 = Color32::from_rgb(224, 108, 90);
 const P2_COLOR: Color32 = Color32::from_rgb(90, 200, 224);
@@ -28,38 +31,39 @@ fn player_color(p: usize) -> Color32 {
     }
 }
 
-/// Normalized (0..1) cell positions from the engine's own axial tables.
+/// Board coordinates in axial-space units; screen mapping preserves geometry.
 fn board_points() -> [Pos2; 121] {
-    let mut pts = [(0.0f32, 0.0f32); 121];
-    let (mut min_x, mut min_y, mut max_x, mut max_y) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+    let mut pts = [Pos2::ZERO; 121];
     for i in 0..121 {
         let q = ccgui::ccp::board::COORD_Q[i] as f32;
         let r = ccgui::ccp::board::COORD_R[i] as f32;
-        let x = 3f32.sqrt() * (q + r / 2.0);
-        let y = 1.5 * r;
-        pts[i] = (x, y);
-        min_x = min_x.min(x);
-        max_x = max_x.max(x);
-        min_y = min_y.min(y);
-        max_y = max_y.max(y);
+        pts[i] = Pos2::new(3f32.sqrt() * (q + r / 2.0), 1.5 * r);
     }
-    let w = (max_x - min_x).max(1e-6);
-    let h = (max_y - min_y).max(1e-6);
-    let pad = 0.05f32;
-    let mut out = [Pos2::ZERO; 121];
-    for i in 0..121 {
-        let nx = (pts[i].0 - min_x) / w;
-        let ny = (pts[i].1 - min_y) / h;
-        out[i] = Pos2::new(pad + nx * (1.0 - 2.0 * pad), pad + ny * (1.0 - 2.0 * pad));
-    }
-    out
+    pts
 }
 
-fn norm_to_screen(rect: Rect, norm: Pos2) -> Pos2 {
-    let s = rect.width().min(rect.height());
-    let ox = rect.center().x - s / 2.0;
-    let oy = rect.top() + (rect.height() - s) / 2.0;
-    Pos2::new(ox + norm.x * s, oy + norm.y * s)
+fn board_transform(rect: Rect, pts: &[Pos2; 121]) -> (f32, Vec2, f32) {
+    let (mut min_x, mut min_y, mut max_x, mut max_y) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+    for point in pts {
+        min_x = min_x.min(point.x);
+        max_x = max_x.max(point.x);
+        min_y = min_y.min(point.y);
+        max_y = max_y.max(point.y);
+    }
+    let margin = 0.08;
+    let scale = (rect.width() * (1.0 - 2.0 * margin) / (max_x - min_x))
+        .min(rect.height() * (1.0 - 2.0 * margin) / (max_y - min_y));
+    let center = Pos2::new((min_x + max_x) / 2.0, (min_y + max_y) / 2.0);
+    let adjacent = pts[1].distance(pts[0]);
+    (
+        scale,
+        rect.center().to_vec2() - center.to_vec2() * scale - rect.left_top().to_vec2(),
+        adjacent * scale,
+    )
+}
+
+fn board_point(rect: Rect, point: Pos2, scale: f32, offset: Vec2) -> Pos2 {
+    rect.left_top() + offset + point.to_vec2() * scale
 }
 
 /// Convex hull (Andrew monotone chain, collinear points dropped). HOME cell
@@ -98,14 +102,25 @@ struct Anim {
     dur: f64,
 }
 
+struct AnalysisState {
+    session: u64,
+    revision: u64,
+    request: ccgui::game::AnalysisRequest,
+}
+
 pub struct App {
     game: Game,
     cfg: [SideCfg; 2],
-    engines: Vec<SideCfg>,
+    engines: Vec<EngineDefinition>,
+    preset_path: Option<PathBuf>,
     sel: [usize; 2], // 0 = Human, 1..=N = engine, N+1 = Add engine
     adding_engine: Option<usize>,
+    options_side: Option<usize>,
+    options_original: Option<EngineDefinition>,
+    options_draft: EngineDefinition,
     engine_name: String,
     engine_cmd: String,
+    engine_draft: EngineDefinition,
     pts: [Pos2; 121],
     selected: Option<usize>,
     anim: Option<Anim>,
@@ -117,37 +132,86 @@ pub struct App {
     score: [u32; 3], // P1 wins, P2 wins, draws (since last manual reset)
     was_over: bool,
     over_at: Option<Instant>,
+    analysis: Option<AnalysisState>,
+    analysis_result: Option<(u64, u64, AnalysisResult)>,
+    analysis_error: Option<(u64, u64, String)>,
+    analysis_topk: usize,
+    analysis_player: usize,
+    clock_enabled: bool,
+    clock_minutes: [u64; 2],
+    clock_seconds: [u64; 2],
+    scored_revision: u64,
 }
 
 impl App {
     fn new() -> App {
+        let (engines, preset_path, load_error) = match ccgui::presets::default_path() {
+            Ok(path) => match ccgui::presets::load(&path) {
+                Ok(engines) => (engines, Some(path), None),
+                Err(error) => (
+                    Vec::new(),
+                    None,
+                    Some(format!(
+                        "Could not load engine presets: {error}. Fix or remove the file and restart to enable saving."
+                    )),
+                ),
+            },
+            Err(error) => (
+                Vec::new(),
+                None,
+                Some(format!("Engine preset storage is unavailable: {error}")),
+            ),
+        };
         let game = Game::new();
         let cfg = [SideCfg::default(), SideCfg::default()];
         game.new_game(cfg[0].clone(), cfg[1].clone());
         App {
             game,
             cfg,
-            engines: Vec::new(),
+            engines,
+            preset_path,
             sel: [0, 0],
             adding_engine: None,
+            options_side: None,
+            options_original: None,
+            options_draft: EngineDefinition::default(),
             engine_name: String::new(),
             engine_cmd: String::new(),
+            engine_draft: EngineDefinition::default(),
             pts: board_points(),
             selected: None,
             anim: None,
             seen_len: 0,
             last_gen: 1,
             log_tab: 0,
-            msg: None,
+            msg: load_error.map(|error| (error, Instant::now())),
             auto: false,
             score: [0, 0, 0],
             was_over: false,
             over_at: None,
+            analysis: None,
+            analysis_result: None,
+            analysis_error: None,
+            analysis_topk: 5,
+            analysis_player: 0,
+            clock_enabled: false,
+            clock_minutes: [5, 5],
+            clock_seconds: [0, 0],
+            scored_revision: 0,
         }
     }
 
     fn flash(&mut self, s: impl Into<String>) {
         self.msg = Some((s.into(), Instant::now()));
+    }
+
+    fn validate_clock_inputs(&mut self) -> bool {
+        let valid = clock_inputs_valid(self.clock_enabled, self.clock_minutes, self.clock_seconds);
+        if !valid {
+            self.auto = false;
+            self.flash("Each player's match clock must be greater than zero");
+        }
+        valid
     }
 
     fn idx_of(&self, p: usize) -> usize {
@@ -156,7 +220,9 @@ impl App {
         }
         self.engines
             .iter()
-            .position(|e| same_engine(e, &self.cfg[p]))
+            .position(|engine| {
+                engine.label == self.cfg[p].label && engine.command == self.cfg[p].cmd
+            })
             .map(|i| i + 1)
             .unwrap_or(0)
     }
@@ -167,14 +233,16 @@ impl App {
             self.adding_engine = Some(p);
             self.engine_name.clear();
             self.engine_cmd.clear();
+            self.engine_draft = EngineDefinition::default();
             return;
         }
-        self.sel[p] = idx;
-        self.cfg[p] = if idx == 0 {
-            SideCfg::default()
-        } else {
-            self.engines[idx - 1].clone()
+        let Some(engine) = idx.checked_sub(1).and_then(|index| self.engines.get(index)) else {
+            self.sel[p] = 0;
+            self.cfg[p] = SideCfg::default();
+            return;
         };
+        self.sel[p] = idx;
+        self.cfg[p] = engine.to_side();
     }
 
     fn add_engine_dialog(&mut self, ctx: &egui::Context) {
@@ -198,6 +266,8 @@ impl App {
                         .font(egui::TextStyle::Monospace),
                 );
                 ui.label("Include the executable and any arguments; quote paths with spaces.");
+                ui.separator();
+                Self::engine_options_ui(ui, &mut self.engine_draft);
                 ui.horizontal(|ui| {
                     if ui.button("Add engine").clicked() {
                         add = true;
@@ -215,16 +285,33 @@ impl App {
             } else if self.engines.iter().any(|e| e.label == name) {
                 self.flash("An engine with that name already exists");
             } else {
-                let engine = SideCfg {
-                    kind: SideKind::Engine,
-                    cmd: cmd.to_string(),
+                let engine = EngineDefinition {
                     label: name.to_string(),
-                    ..SideCfg::default()
+                    command: cmd.to_string(),
+                    ..self.engine_draft.clone()
                 };
-                self.engines.push(engine.clone());
-                self.sel[p] = self.engines.len();
-                self.cfg[p] = engine;
-                self.adding_engine = None;
+                if let Err(error) = ccgui::presets::validate_for_ui(&engine) {
+                    self.flash(error);
+                    return;
+                }
+                let path = match &self.preset_path {
+                    Some(path) => path.clone(),
+                    None => {
+                        self.flash("Engine presets could not be saved: engine preset storage is unavailable");
+                        return;
+                    }
+                };
+                match ccgui::presets::append(&path, &engine) {
+                    Ok(engines) => {
+                        self.engines = engines;
+                        self.sel[p] = self.engines.len();
+                        self.cfg[p] = self.engines[self.engines.len() - 1].to_side();
+                        self.adding_engine = None;
+                    }
+                    Err(error) => {
+                        self.flash(format!("Engine presets could not be saved: {error}"));
+                    }
+                }
             }
         }
         if !open || cancel {
@@ -232,9 +319,134 @@ impl App {
         }
     }
 
+    fn options_dialog(&mut self, ctx: &egui::Context) {
+        let Some(p) = self.options_side else { return };
+        let mut open = true;
+        let mut save = false;
+        let mut cancel = false;
+        egui::Window::new(format!("{} engine options", player_label(p)))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .show(ctx, |ui| {
+                Self::engine_options_ui(ui, &mut self.options_draft);
+                ui.horizontal(|ui| {
+                    if ui.button("Apply").clicked() {
+                        save = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+        if save {
+            if let Err(error) = ccgui::presets::validate_for_ui(&self.options_draft) {
+                self.flash(error);
+            } else if let Err(error) = self.sync_engine_definition(p) {
+                self.flash(format!("Engine presets could not be saved: {error}"));
+            } else {
+                self.options_side = None;
+                self.options_original = None;
+            }
+        }
+        if cancel || !open {
+            self.options_side = None;
+            self.options_original = None;
+        }
+    }
+
+    fn sync_engine_definition(&mut self, p: usize) -> Result<(), String> {
+        let original = self
+            .options_original
+            .clone()
+            .ok_or_else(|| "no saved engine preset is selected".to_string())?;
+        let path = self
+            .preset_path
+            .clone()
+            .ok_or_else(|| "engine preset storage is unavailable".to_string())?;
+        let selected = self
+            .idx_of(p)
+            .checked_sub(1)
+            .and_then(|index| self.engines.get(index));
+        if selected != Some(&original) {
+            return Err("the edited engine is no longer selected".into());
+        }
+        self.engines = ccgui::presets::update(&path, &original, &self.options_draft)?;
+        apply_definition_to_matching_sides(&mut self.cfg, &original, &self.options_draft);
+        Ok(())
+    }
+
+    fn engine_options_ui(ui: &mut Ui, cfg: &mut EngineDefinition) {
+        ui.checkbox(&mut cfg.negotiate_protocol, "Negotiate CCP protocol");
+        ui.checkbox(&mut cfg.supports_stop, "Supports CCP stop");
+        ui.checkbox(
+            &mut cfg.startpos,
+            "Send position startpos during handshake (full positions still sent)",
+        );
+        ui.horizontal(|ui| {
+            ui.label("Threads (0 omits option)");
+            ui.add(egui::DragValue::new(&mut cfg.threads).range(0..=32));
+        });
+        ui.horizontal(|ui| {
+            let mut enabled = cfg.gpu.is_some();
+            if ui.checkbox(&mut enabled, "GPU option").changed() {
+                cfg.gpu = enabled.then(String::new);
+            }
+            if enabled {
+                let mut value = cfg.gpu.clone().unwrap_or_default();
+                ui.label("value");
+                if ui.text_edit_singleline(&mut value).changed() {
+                    cfg.gpu = Some(value);
+                }
+            } else {
+                cfg.gpu = None;
+            }
+        });
+        ui.separator();
+        ui.label("Additional setoption commands");
+        let mut remove = None;
+        for (index, option) in cfg.options.iter_mut().enumerate() {
+            ui.horizontal(|ui| {
+                ui.text_edit_singleline(&mut option.name);
+                ui.label("value");
+                ui.text_edit_singleline(&mut option.value);
+                if ui.button("Remove").clicked() {
+                    remove = Some(index);
+                }
+            });
+        }
+        if let Some(index) = remove {
+            cfg.options.remove(index);
+        }
+        if ui.button("Add option").clicked() {
+            cfg.options.push(EngineSetting::default());
+        }
+    }
+
     fn side_panel(&mut self, ui: &mut Ui, snap: &Snapshot) {
-        ui.heading("CCAI Chinese Checkers");
-        ui.label("Any CCP engine can play.");
+        ui.heading("Chinese Checkers");
+        ui.separator();
+        ui.label(egui::RichText::new("Timer").strong());
+        ui.checkbox(&mut self.clock_enabled, "Enabled");
+        if self.clock_enabled {
+            for (p, label) in [(0, "P1"), (1, "P2")] {
+                ui.horizontal(|ui| {
+                    ui.label(label);
+                    ui.add(egui::DragValue::new(&mut self.clock_minutes[p]).range(0..=1440));
+                    ui.label("min");
+                    ui.add(egui::DragValue::new(&mut self.clock_seconds[p]).range(0..=59));
+                    ui.label("sec");
+                });
+            }
+        }
+        if let Some(clocks) = snap.clocks {
+            ui.horizontal(|ui| {
+                ui.label("P1");
+                ui.label(format_clock(clocks[0]));
+                ui.label("P2");
+                ui.label(format_clock(clocks[1]));
+            });
+        }
         ui.separator();
 
         for p in 0..2 {
@@ -261,20 +473,80 @@ impl App {
                 self.apply_side_sel(p, self.sel[p]);
             }
             if self.cfg[p].kind == SideKind::Engine {
+                if ui.button("Options…").clicked() {
+                    let preset = self
+                        .idx_of(p)
+                        .checked_sub(1)
+                        .and_then(|index| self.engines.get(index).cloned());
+                    self.options_original = preset.clone();
+                    self.options_draft = preset.unwrap_or_else(|| {
+                        EngineDefinition::from_side(&self.cfg[p]).unwrap_or_default()
+                    });
+                    self.options_side = Some(p);
+                }
                 ui.horizontal(|ui| {
-                    ui.label("movetime");
-                    ui.add(
-                        egui::DragValue::new(&mut self.cfg[p].movetime_ms)
-                            .range(50..=10_000)
-                            .speed(50)
-                            .suffix(" ms"),
-                    );
-                    ui.add(
-                        egui::DragValue::new(&mut self.cfg[p].threads)
-                            .range(1..=32)
-                            .prefix("threads "),
-                    );
+                    let label = match self.cfg[p].search {
+                        SearchMode::MovetimeMs(_) => "movetime",
+                        SearchMode::Nodes(_) => "nodes",
+                        SearchMode::Depth(_) => "depth",
+                        SearchMode::Clock { .. } => "clock",
+                    };
+                    egui::ComboBox::from_id_salt(format!("search-mode-{p}"))
+                        .selected_text(label)
+                        .show_ui(ui, |ui| {
+                            for (name, mode) in [
+                                ("movetime", SearchMode::MovetimeMs(self.cfg[p].movetime_ms)),
+                                ("nodes", SearchMode::Nodes(100_000)),
+                                ("depth", SearchMode::Depth(12)),
+                            ] {
+                                let selected = std::mem::discriminant(&self.cfg[p].search)
+                                    == std::mem::discriminant(&mode);
+                                if ui.selectable_label(selected, name).clicked() {
+                                    self.cfg[p].search = mode;
+                                }
+                            }
+                        });
                 });
+                match &mut self.cfg[p].search {
+                    SearchMode::MovetimeMs(_) => {
+                        ui.add(
+                            egui::DragValue::new(&mut self.cfg[p].movetime_ms)
+                                .range(50..=10_000)
+                                .speed(50)
+                                .suffix(" ms"),
+                        );
+                    }
+                    SearchMode::Nodes(nodes) => {
+                        ui.add(
+                            egui::DragValue::new(nodes)
+                                .range(1..=100_000_000)
+                                .prefix("nodes "),
+                        );
+                    }
+                    SearchMode::Depth(depth) => {
+                        ui.add(egui::DragValue::new(depth).range(1..=256).prefix("depth "));
+                    }
+                    SearchMode::Clock { .. } => {}
+                }
+                let metadata = &snap.metadata[p];
+                if !metadata.options.is_empty() {
+                    let options = metadata
+                        .options
+                        .iter()
+                        .map(|option| option.name.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    ui.label(format!("options: {options}")).on_hover_text(
+                        "Advertised by the engine; advertisement does not prove implementation",
+                    );
+                }
+                let info = &metadata.info;
+                if info.depth.is_some() || info.nodes.is_some() || info.score_cp.is_some() {
+                    ui.label(format!(
+                        "info depth {:?} · nodes {:?} · cp {:?} · pv {:?}",
+                        info.depth, info.nodes, info.score_cp, info.pv
+                    ));
+                }
             }
             let name = &snap.engine_names[p];
             let info = if self.cfg[p].kind == SideKind::Human {
@@ -289,15 +561,30 @@ impl App {
         }
 
         if ui.button("New game").clicked() {
+            if !self.validate_clock_inputs() {
+                return;
+            }
+            self.apply_match_clocks();
+            self.analysis = None;
+            self.analysis_result = None;
+            self.analysis_error = None;
             self.selected = None;
             self.anim = None;
             self.seen_len = 0;
             self.score = [0, 0, 0];
             self.was_over = false;
+            self.scored_revision = 0;
             self.game.new_game(self.cfg[0].clone(), self.cfg[1].clone());
+        }
+        if snap.can_stop && ui.button("Stop").clicked() {
+            if let Err(error) = self.game.stop() {
+                self.flash(error);
+            }
         }
         ui.horizontal(|ui| {
             if ui.button("Undo").clicked() {
+                self.analysis = None;
+                self.analysis_result = None;
                 self.game.undo();
             }
             if ui.button("Swap sides").clicked() {
@@ -334,8 +621,10 @@ impl App {
                 self.cfg[1] = self.cfg[0].clone();
             }
         }
+        ui.separator();
+        ui.label(egui::RichText::new("Match score").strong());
         ui.label(format!(
-            "Match score — P1 {} : {} P2 ({} draws)",
+            "P1 {} : {} P2 · {} draws",
             self.score[0], self.score[1], self.score[2]
         ));
         if let Some((m, t)) = &self.msg {
@@ -345,12 +634,6 @@ impl App {
         }
 
         ui.separator();
-        ui.label(
-            egui::RichText::new("Referee: CCP rules linked in-process.")
-                .weak()
-                .size(11.0),
-        );
-
         ui.label(egui::RichText::new("Moves").strong());
         egui::ScrollArea::vertical()
             .id_salt("moves")
@@ -369,8 +652,31 @@ impl App {
             });
     }
 
+    fn apply_match_clocks(&mut self) {
+        let initial_ms = [self.clock_millis(0), self.clock_millis(1)];
+        for side in &mut self.cfg {
+            side.search = if self.clock_enabled {
+                SearchMode::Clock {
+                    wtime_ms: initial_ms[0],
+                    btime_ms: initial_ms[1],
+                }
+            } else if matches!(side.search, SearchMode::Clock { .. }) {
+                SearchMode::MovetimeMs(side.movetime_ms)
+            } else {
+                side.search.clone()
+            };
+        }
+    }
+
+    fn clock_millis(&self, player: usize) -> u64 {
+        self.clock_minutes[player]
+            .saturating_mul(60)
+            .saturating_add(self.clock_seconds[player])
+            .saturating_mul(1000)
+    }
+
     fn log_panel(&mut self, ui: &mut Ui, snap: &Snapshot) {
-        let tabs = ["Events", "P1 protocol", "P2 protocol"];
+        let tabs = ["Events", "P1 protocol", "P2 protocol", "Analysis"];
         ui.horizontal(|ui| {
             for (i, t) in tabs.iter().enumerate() {
                 if ui.selectable_label(self.log_tab == i, *t).clicked() {
@@ -381,14 +687,89 @@ impl App {
         egui::ScrollArea::vertical()
             .id_salt("log")
             .auto_shrink([false, false])
-            .show(ui, |ui| {
-                let lines: Vec<String> = match self.log_tab {
-                    0 => snap.events.clone(),
-                    1 => snap.engine_logs[0].iter().rev().cloned().collect(),
-                    _ => snap.engine_logs[1].iter().rev().cloned().collect(),
-                };
-                for l in lines {
-                    ui.label(egui::RichText::new(l).monospace().size(11.0));
+            .show(ui, |ui| match self.log_tab {
+                0..=2 => {
+                    let lines: Vec<String> = match self.log_tab {
+                        0 => snap.events.clone(),
+                        1 => snap.engine_logs[0].iter().rev().cloned().collect(),
+                        _ => snap.engine_logs[1].iter().rev().cloned().collect(),
+                    };
+                    for line in lines {
+                        ui.label(egui::RichText::new(line).monospace().size(11.0));
+                    }
+                }
+                _ => {
+                    ui.horizontal(|ui| {
+                        ui.label("side");
+                        egui::ComboBox::from_id_salt("analysis-side")
+                            .selected_text(player_label(self.analysis_player))
+                            .show_ui(ui, |ui| {
+                                for p in 0..2 {
+                                    if ui
+                                        .selectable_label(
+                                            self.analysis_player == p,
+                                            player_label(p),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.analysis_player = p;
+                                        self.analysis = None;
+                                        self.analysis_result = None;
+                                        self.analysis_error = None;
+                                    }
+                                }
+                            });
+                        if ui
+                            .add(
+                                egui::DragValue::new(&mut self.analysis_topk)
+                                    .range(1..=121)
+                                    .prefix("topk "),
+                            )
+                            .changed()
+                        {
+                            self.analysis = None;
+                            self.analysis_result = None;
+                            self.analysis_error = None;
+                        }
+                        if ui.button("Analyze").clicked() {
+                            match self.game.analyze(self.analysis_player, self.analysis_topk) {
+                                Ok(request) => {
+                                    self.analysis = Some(AnalysisState {
+                                        session: request.session,
+                                        revision: request.revision,
+                                        request,
+                                    });
+                                    self.analysis_result = None;
+                                    self.analysis_error = None;
+                                }
+                                Err(error) => {
+                                    self.analysis_error = Some((snap.session, snap.revision, error))
+                                }
+                            }
+                        }
+                    });
+                    if let Some((session, revision, error)) = &self.analysis_error {
+                        if *session == snap.session && *revision == snap.revision {
+                            ui.colored_label(Color32::from_rgb(240, 130, 100), error);
+                        }
+                    }
+                    if let Some((session, revision, result)) = &self.analysis_result {
+                        ui.label(format!(
+                            "session {session} · revision {revision} · value {:.4}",
+                            result.value
+                        ));
+                        for mv in &result.moves {
+                            let path = mv
+                                .path
+                                .iter()
+                                .map(u8::to_string)
+                                .collect::<Vec<_>>()
+                                .join("-");
+                            ui.label(format!("{path} · policy {:.4}", mv.policy));
+                        }
+                    } else if self.analysis.is_some() {
+                        ui.label("Analyzing in a separate engine process…");
+                    }
                 }
             });
     }
@@ -434,12 +815,11 @@ impl App {
     fn board(&mut self, ui: &mut Ui, snap: &Snapshot) {
         let (resp, painter) = ui.allocate_painter(ui.available_size(), Sense::click());
         let rect = resp.rect;
-        let s = rect.width().min(rect.height());
-        let spacing = s * 0.0676; // ≈ adjacent-cell distance in this layout
+        let pts = self.pts;
+        let (scale, offset, spacing) = board_transform(rect, &pts);
         let hole_r = spacing * 0.34;
         let marble_r = spacing * 0.30;
-        let pts = self.pts;
-        let at = |i: usize| norm_to_screen(rect, pts[i]);
+        let at = |i: usize| board_point(rect, pts[i], scale, offset);
 
         // goal triangles (p's target = opponent home), hull-ordered so the
         // fill is the actual triangle and not a self-intersecting blob
@@ -592,11 +972,58 @@ impl App {
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.add_engine_dialog(ctx);
+        self.options_dialog(ctx);
+        if let Some(analysis) = &self.analysis {
+            match analysis.request.try_recv() {
+                Ok(Ok(result)) => {
+                    self.analysis_result = Some((analysis.session, analysis.revision, result));
+                    self.analysis_error = None;
+                    self.analysis = None;
+                }
+                Ok(Err(error)) => {
+                    self.analysis_error = Some((analysis.session, analysis.revision, error));
+                    self.analysis = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.analysis_error = Some((
+                        analysis.session,
+                        analysis.revision,
+                        "analysis worker disconnected".into(),
+                    ));
+                    self.analysis = None;
+                }
+            }
+        }
         let snap = self.game.snapshot();
+        if self
+            .analysis_result
+            .as_ref()
+            .map(|(session, revision, _)| *session != snap.session || *revision != snap.revision)
+            .unwrap_or(false)
+        {
+            self.analysis_result = None;
+        }
+        if self
+            .analysis_error
+            .as_ref()
+            .map(|(session, revision, _)| *session != snap.session || *revision != snap.revision)
+            .unwrap_or(false)
+        {
+            self.analysis_error = None;
+        }
+        if self
+            .analysis
+            .as_ref()
+            .map(|analysis| analysis.session != snap.session || analysis.revision != snap.revision)
+            .unwrap_or(false)
+        {
+            self.analysis = None;
+        }
 
         // reset transient state on new game / undo
-        if snap.gen != self.last_gen {
-            self.last_gen = snap.gen;
+        if snap.session != self.last_gen {
+            self.last_gen = snap.session;
             self.selected = None;
             self.anim = None;
             self.seen_len = 0;
@@ -624,6 +1051,10 @@ impl eframe::App for App {
         if over && !self.was_over {
             self.was_over = true;
             self.over_at = Some(Instant::now());
+            ctx.request_repaint_after(Duration::from_millis(1000));
+        }
+        if over && self.scored_revision != snap.revision {
+            self.scored_revision = snap.revision;
             if let Status::Over { winner, .. } = &snap.status {
                 match winner {
                     Some(0) => self.score[0] += 1,
@@ -632,8 +1063,10 @@ impl eframe::App for App {
                     _ => {}
                 }
             }
-            ctx.request_repaint_after(Duration::from_millis(1000));
         } else if !over {
+            self.scored_revision = 0;
+        }
+        if !over {
             self.was_over = false;
         }
         if self.auto
@@ -645,11 +1078,14 @@ impl eframe::App for App {
                 .map(|t| t.elapsed() >= Duration::from_millis(900))
                 .unwrap_or(false)
         {
-            self.over_at = None;
-            self.selected = None;
-            self.anim = None;
-            self.seen_len = 0;
-            self.game.new_game(self.cfg[0].clone(), self.cfg[1].clone());
+            if self.validate_clock_inputs() {
+                self.over_at = None;
+                self.selected = None;
+                self.anim = None;
+                self.seen_len = 0;
+                self.apply_match_clocks();
+                self.game.new_game(self.cfg[0].clone(), self.cfg[1].clone());
+            }
         }
 
         egui::SidePanel::left("setup")
@@ -677,6 +1113,156 @@ impl eframe::App for App {
     }
 }
 
+fn apply_definition_to_matching_sides(
+    sides: &mut [SideCfg; 2],
+    original: &EngineDefinition,
+    updated: &EngineDefinition,
+) {
+    for side in sides {
+        if side.kind == SideKind::Engine
+            && side.label == original.label
+            && side.cmd == original.command
+        {
+            updated.apply_to(side);
+        }
+    }
+}
+
+fn clock_inputs_valid(enabled: bool, minutes: [u64; 2], seconds: [u64; 2]) -> bool {
+    !enabled
+        || minutes
+            .into_iter()
+            .zip(seconds)
+            .all(|(minutes, seconds)| minutes > 0 || seconds > 0)
+}
+
+fn format_clock(ms: u64) -> String {
+    let total_seconds = ms.div_ceil(1000);
+    format!("{}:{:02}", total_seconds / 60, total_seconds % 60)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zero_total_clocks_are_rejected_only_when_enabled() {
+        assert!(!clock_inputs_valid(true, [0, 5], [0, 0]));
+        assert!(!clock_inputs_valid(true, [5, 0], [0, 0]));
+        assert!(clock_inputs_valid(true, [0, 5], [1, 0]));
+        assert!(clock_inputs_valid(true, [5, 0], [0, 1]));
+        assert!(clock_inputs_valid(false, [0, 0], [0, 0]));
+    }
+
+    #[test]
+    fn clock_display_uses_minutes_and_seconds() {
+        assert_eq!(format_clock(0), "0:00");
+        assert_eq!(format_clock(1), "0:01");
+        assert_eq!(format_clock(59_000), "0:59");
+        assert_eq!(format_clock(60_000), "1:00");
+        assert_eq!(format_clock(61_000), "1:01");
+        assert_eq!(format_clock(300_000), "5:00");
+        assert_eq!(format_clock(3_599_999), "60:00");
+    }
+
+    #[test]
+    fn custom_option_names_are_validated() {
+        let mut cfg = EngineDefinition {
+            label: "Test".into(),
+            command: "engine".into(),
+            ..EngineDefinition::default()
+        };
+        cfg.options.push(EngineSetting {
+            name: "UCI Chess960".into(),
+            value: "true".into(),
+        });
+        assert!(ccgui::presets::validate_for_ui(&cfg).is_ok());
+        cfg.options[0].value = "bad\nvalue".into();
+        assert!(ccgui::presets::validate_for_ui(&cfg).is_err());
+        cfg.options[0].value = "true".into();
+        cfg.options[0].name = "  ".into();
+        assert!(ccgui::presets::validate_for_ui(&cfg).is_err());
+    }
+
+    #[test]
+    fn idx_of_matches_preset_identity_and_human() {
+        let mut app = App::new();
+        let first = EngineDefinition {
+            label: "First".into(),
+            command: "first".into(),
+            ..EngineDefinition::default()
+        };
+        let second = EngineDefinition {
+            label: "Second".into(),
+            command: "second".into(),
+            ..EngineDefinition::default()
+        };
+        app.engines = vec![first.clone(), second.clone()];
+        app.cfg[0] = second.to_side();
+        assert_eq!(app.idx_of(0), 2);
+        app.cfg[0] = first.to_side();
+        assert_eq!(app.idx_of(0), 1);
+        app.cfg[0] = SideCfg::default();
+        assert_eq!(app.idx_of(0), 0);
+
+        app.cfg[0].label = "Missing".into();
+        app.cfg[0].cmd = "missing".into();
+        app.cfg[0].kind = SideKind::Engine;
+        assert_eq!(app.idx_of(0), 0);
+        app.apply_side_sel(0, 99);
+        assert_eq!(app.sel[0], 0);
+        assert_eq!(app.cfg[0], SideCfg::default());
+    }
+
+    #[test]
+    fn applying_definition_updates_all_matching_sides_only() {
+        let original = EngineDefinition {
+            label: "Shared".into(),
+            command: "engine".into(),
+            ..EngineDefinition::default()
+        };
+        let mut updated = original.clone();
+        updated.threads = 8;
+        let mut sides = [original.to_side(), original.to_side()];
+        sides[0].search = SearchMode::Depth(12);
+        sides[1].search = SearchMode::Nodes(1234);
+        apply_definition_to_matching_sides(&mut sides, &original, &updated);
+        assert_eq!(sides[0].threads, 8);
+        assert_eq!(sides[1].threads, 8);
+        assert_eq!(sides[0].search, SearchMode::Depth(12));
+        assert_eq!(sides[1].search, SearchMode::Nodes(1234));
+
+        let mut sides = [original.to_side(), SideCfg::default()];
+        apply_definition_to_matching_sides(&mut sides, &original, &updated);
+        assert_eq!(sides[1].kind, SideKind::Human);
+        assert_eq!(sides[1].label, "Human");
+    }
+
+    #[test]
+    fn board_transform_preserves_geometry_and_stays_inside_panel() {
+        let pts = board_points();
+        let rect = Rect::from_min_size(Pos2::new(100.0, 50.0), Vec2::new(900.0, 700.0));
+        let (scale, offset, spacing) = board_transform(rect, &pts);
+        assert!(scale > 0.0);
+        assert!(spacing > 0.0);
+        for point in pts {
+            let screen = board_point(rect, point, scale, offset);
+            assert!(screen.x >= rect.left() && screen.x <= rect.right());
+            assert!(screen.y >= rect.top() && screen.y <= rect.bottom());
+        }
+        let a = board_point(rect, pts[0], scale, offset);
+        let b = board_point(rect, pts[1], scale, offset);
+        assert!((a.distance(b) - spacing).abs() < 0.001);
+        let center = pts
+            .iter()
+            .fold(Vec2::ZERO, |sum, point| sum + point.to_vec2())
+            / pts.len() as f32;
+        let screen_center = board_point(rect, Pos2::new(center.x, center.y), scale, offset);
+        assert!((screen_center.x - rect.center().x).abs() < rect.width() * 0.1);
+        assert!((screen_center.y - rect.center().y).abs() < rect.height() * 0.1);
+    }
+}
+
 fn main() -> eframe::Result<()> {
     let icon = egui::IconData {
         rgba: include_bytes!("../assets/icon-256.rgba").to_vec(),
@@ -690,7 +1276,7 @@ fn main() -> eframe::Result<()> {
         ..Default::default()
     };
     eframe::run_native(
-        "CCAI Chinese Checkers",
+        "Chinese Checkers",
         opts,
         Box::new(|cc| {
             cc.egui_ctx.set_visuals(egui::Visuals::dark());
